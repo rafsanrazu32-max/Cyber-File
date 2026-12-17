@@ -1,12 +1,12 @@
 import os
+import json
+import uuid
 import asyncio
 import logging
 import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from bson.objectid import ObjectId
-from pymongo import MongoClient
 from telegram import (
     Update,
     KeyboardButton,
@@ -23,33 +23,47 @@ from telegram.ext import (
     filters,
 )
 
-# ================= লগিং সেটআপ =================
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
 
-# ================= কনফিগারেশন (Environment Variables) =================
+# ================= কনফিগারেশন =================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-MONGO_URI = os.environ.get("MONGO_URI", "").strip()
 ADMIN_RAW = os.environ.get("ADMIN_ID", "").strip()
 PORT = int(os.environ.get("PORT", 10000))
 
 ADMIN_IDS = [int(x.strip()) for x in ADMIN_RAW.split(",") if x.strip().isdigit()]
 
-if not BOT_TOKEN or not MONGO_URI or not ADMIN_IDS:
-    raise RuntimeError(
-        "অবশ্যই BOT_TOKEN, MONGO_URI এবং ADMIN_ID এনভায়রনমেন্ট ভেরিয়েবলে সেট করতে হবে!"
-    )
+if not BOT_TOKEN or not ADMIN_IDS:
+    raise RuntimeError("BOT_TOKEN এবং ADMIN_ID সেট করুন!")
 
-# ================= ডাটাবেস কানেকশন (MongoDB) =================
-mongo_client = MongoClient(MONGO_URI)
-db = mongo_client["telegram_file_bot"]
-items_col = db["items"]
-users_col = db["users"]
+# ================= ডাটা স্টোরেজ (লোকাল JSON) =================
+DATA_FILE = "bot_data.json"
 
-# ================= ক্যাটাগরি ও বাটন কনফিগ =================
+
+def load_data() -> dict:
+    if not os.path.exists(DATA_FILE):
+        return {"items": []}
+    try:
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if "items" not in data or not isinstance(data["items"], list):
+            data["items"] = []
+        return data
+    except Exception:
+        return {"items": []}
+
+
+def save_data(data: dict) -> None:
+    tmp_file = DATA_FILE + ".tmp"
+    with open(tmp_file, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_file, DATA_FILE)
+
+
+# ================= বাটন ও ক্যাটাগরি =================
 CATEGORIES = {
     "IMP_PLP": "𝗜𝗠𝗣 𝗣𝗟𝗣",
     "SUS_PLP": "𝗦𝗨𝗦 𝗣𝗟𝗣",
@@ -76,49 +90,34 @@ def get_main_keyboard(user_id: int) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
 
 
-def save_user(user) -> None:
-    if not user:
-        return
-    users_col.update_one(
-        {"user_id": user.id},
-        {
-            "$set": {
-                "user_id": user.id,
-                "first_name": user.first_name or "",
-                "username": user.username or "",
-                "last_seen": datetime.now(timezone.utc),
-            }
-        },
-        upsert=True,
-    )
+def get_category_items(cat_key: str) -> list:
+    data = load_data()
+    items = [item for item in data["items"] if item.get("category") == cat_key]
+    items.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    return items
 
 
-# ================= ইউজার ফাইল লিস্ট তৈরি =================
 def build_category_markup(cat_key: str, page: int = 0):
-    total_items = items_col.count_documents({"category": cat_key})
+    items = get_category_items(cat_key)
+    total_items = len(items)
     if total_items == 0:
         return None, 0
 
     total_pages = max(1, (total_items + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE)
     page = max(0, min(page, total_pages - 1))
 
-    cursor = (
-        items_col.find({"category": cat_key})
-        .sort("created_at", -1)
-        .skip(page * ITEMS_PER_PAGE)
-        .limit(ITEMS_PER_PAGE)
-    )
+    start = page * ITEMS_PER_PAGE
+    page_items = items[start : start + ITEMS_PER_PAGE]
 
     buttons = []
-    for item in cursor:
+    for item in page_items:
         name = item.get("file_name", "ফাইল")
         if len(name) > 35:
             name = name[:32] + "..."
         buttons.append(
-            [InlineKeyboardButton(f"📁 {name}", callback_data=f"get:{str(item['_id'])}")]
+            [InlineKeyboardButton(f"📁 {name}", callback_data=f"get:{item['id']}")]
         )
 
-    # পেজিনেশন বাটন
     nav_row = []
     if page > 0:
         nav_row.append(
@@ -157,13 +156,12 @@ async def send_stored_item(chat_id: int, item: dict, context: ContextTypes.DEFAU
         await context.bot.send_message(chat_id=chat_id, text=item.get("caption", ""))
 
 
-# ================= এডমিন প্যানেল কিবোর্ড =================
+# ================= এডমিন প্যানেল =================
 def get_admin_menu_markup() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [InlineKeyboardButton("📤 ফাইল আপলোড করুন", callback_data="adm:upload_menu")],
             [InlineKeyboardButton("🗑️ ফাইল ডিলিট করুন", callback_data="adm:delete_menu")],
-            [InlineKeyboardButton("📊 পরিসংখ্যান (Stats)", callback_data="adm:stats")],
         ]
     )
 
@@ -178,7 +176,8 @@ def get_admin_category_markup(action_prefix: str) -> InlineKeyboardMarkup:
 
 
 def build_delete_markup(cat_key: str, page: int = 0):
-    total_items = items_col.count_documents({"category": cat_key})
+    items = get_category_items(cat_key)
+    total_items = len(items)
     if total_items == 0:
         return (
             InlineKeyboardMarkup(
@@ -190,22 +189,18 @@ def build_delete_markup(cat_key: str, page: int = 0):
     total_pages = max(1, (total_items + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE)
     page = max(0, min(page, total_pages - 1))
 
-    cursor = (
-        items_col.find({"category": cat_key})
-        .sort("created_at", -1)
-        .skip(page * ITEMS_PER_PAGE)
-        .limit(ITEMS_PER_PAGE)
-    )
+    start = page * ITEMS_PER_PAGE
+    page_items = items[start : start + ITEMS_PER_PAGE]
 
     buttons = []
-    for item in cursor:
+    for item in page_items:
         name = item.get("file_name", "ফাইল")
         if len(name) > 30:
             name = name[:27] + "..."
         buttons.append(
             [
                 InlineKeyboardButton(
-                    f"❌ {name}", callback_data=f"del_item:{str(item['_id'])}:{cat_key}:{page}"
+                    f"❌ {name}", callback_data=f"del_item:{item['id']}:{cat_key}:{page}"
                 )
             ]
         )
@@ -226,14 +221,12 @@ def build_delete_markup(cat_key: str, page: int = 0):
     return InlineKeyboardMarkup(buttons), total_items
 
 
-# ================= কমান্ড হ্যান্ডলার =================
+# ================= হ্যান্ডলার =================
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    save_user(user)
     context.user_data.pop("upload_category", None)
-
     await update.message.reply_text(
-        f"👋 স্বাগতম {user.first_name}!\nনিচের বাটনগুলো থেকে আপনার প্রয়োজনীয় ফাইল বা তথ্য বেছে নিন:",
+        f"👋 স্বাগতম {user.first_name}!\nনিচের বাটনগুলো থেকে আপনার প্রয়োজনীয় ফাইল বেছে নিন:",
         reply_markup=get_main_keyboard(user.id),
     )
 
@@ -256,20 +249,16 @@ async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     context.user_data.pop("upload_category", None)
     await update.message.reply_text(
-        "✅ বর্তমান কাজ বাতিল করা হয়েছে।",
+        "✅ বাতিল করা হয়েছে।",
         reply_markup=get_main_keyboard(user.id),
     )
 
 
-# ================= মেসেজ হ্যান্ডলার (বাটন ক্লিক ও এডমিন আপলোড) =================
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     user = update.effective_user
-    save_user(user)
-
     text = msg.text.strip() if msg.text else ""
 
-    # ১. যদি ইউজার এডমিন বাটনে ক্লিক করে
     if text == ADMIN_BTN_TEXT:
         context.user_data.pop("upload_category", None)
         if not is_admin(user.id):
@@ -281,28 +270,27 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # ২. যদি ইউজার ৪টি ক্যাটাগরি বাটনের যেকোনো একটিতে ক্লিক করে
     if text in TEXT_TO_CATEGORY:
         context.user_data.pop("upload_category", None)
         cat_key = TEXT_TO_CATEGORY[text]
         markup, total = build_category_markup(cat_key, page=0)
 
         if total == 0:
-            await msg.reply_text(f"📂 **{text}**-এ এখনো কোনো ফাইল যোগ করা হয়নি।", parse_mode="Markdown")
+            await msg.reply_text(f"📂 **{text}**-এ এখনো কোনো ফাইল নেই।", parse_mode="Markdown")
         else:
             await msg.reply_text(
-                f"📂 **{text}** (মোট {total}টি আইটেম)\nডাউনলোড করতে ফাইলের নামের ওপর ক্লিক করুন:",
+                f"📂 **{text}** (মোট {total}টি ফাইল)\nডাউনলোড করতে নামের ওপর ক্লিক করুন:",
                 parse_mode="Markdown",
                 reply_markup=markup,
             )
         return
 
-    # ৩. এডমিন আপলোড মোডে থাকলে ফাইল/মিডিয়া/টেক্সট সেভ করা
     upload_cat = context.user_data.get("upload_category")
     if is_admin(user.id) and upload_cat:
         doc_data = {
+            "id": uuid.uuid4().hex[:12],
             "category": upload_cat,
-            "created_at": datetime.now(timezone.utc),
+            "created_at": datetime.now(timezone.utc).isoformat(),
         }
         caption = msg.caption or ""
 
@@ -338,63 +326,61 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             doc_data["file_name"] = f"📝 {first_line[:28]}"
             doc_data["caption"] = msg.text
         else:
-            await msg.reply_text("⚠️ এই ধরনের ফাইল সাপোর্ট করে না। দয়া করে ফাইল, ছবি, ভিডিও, অডিও বা টেক্সট পাঠান।")
+            await msg.reply_text("⚠️ ফাইল, ছবি, ভিডিও, অডিও অথবা টেক্সট পাঠান।")
             return
 
-        items_col.insert_one(doc_data)
+        data = load_data()
+        data["items"].append(doc_data)
+        save_data(data)
+
         done_markup = InlineKeyboardMarkup(
             [[InlineKeyboardButton("✅ আপলোড শেষ করুন", callback_data="adm:done_upload")]]
         )
         await msg.reply_text(
-            f"✅ **সেভ হয়েছে!**\nক্যাটাগরি: {CATEGORIES[upload_cat]}\nনাম: `{doc_data['file_name']}`\n\nআরও ফাইল পাঠাতে পারেন, অথবা নিচের বাটনে চাপ দিন।",
+            f"✅ **সেভ হয়েছে!** ({CATEGORIES[upload_cat]})\nফাইল: `{doc_data['file_name']}`\n\nআরও ফাইল পাঠাতে পারেন অথবা শেষ হলে নিচের বাটনে চাপ দিন।",
             parse_mode="Markdown",
             reply_markup=done_markup,
         )
         return
 
-    # ৪. অন্য কোনো মেসেজ দিলে
     await msg.reply_text(
         "অনুগ্রহ করে নিচের বাটনগুলো ব্যবহার করুন 👇",
         reply_markup=get_main_keyboard(user.id),
     )
 
 
-# ================= ইনলাইন বাটন (Callback) হ্যান্ডলার =================
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     user = query.from_user
-    data = query.data
+    data_str = query.data
     await query.answer()
 
-    # ----- সাধারণ ইউজারের ফাইল ডাউনলোড -----
-    if data.startswith("get:"):
-        item_id = data.split(":", 1)[1]
-        try:
-            item = items_col.find_one({"_id": ObjectId(item_id)})
-        except Exception:
-            item = None
+    if data_str.startswith("get:"):
+        item_id = data_str.split(":", 1)[1]
+        all_data = load_data()
+        item = next((x for x in all_data["items"] if x.get("id") == item_id), None)
 
         if not item:
-            await query.message.reply_text("⚠️ দুঃখিত, এই ফাইলটি আর পাওয়া যাচ্ছে না।")
+            await query.message.reply_text("⚠️ দুঃখিত, এই ফাইলটি আর নেই।")
             return
 
         await send_stored_item(query.message.chat_id, item, context)
         return
 
-    if data.startswith("cat_page:"):
-        _, cat_key, page_str = data.split(":")
+    if data_str.startswith("cat_page:"):
+        _, cat_key, page_str = data_str.split(":")
         markup, total = build_category_markup(cat_key, int(page_str))
         if markup:
             await query.edit_message_text(
-                f"📂 **{CATEGORIES[cat_key]}** (মোট {total}টি আইটেম)\nডাউনলোড করতে ফাইলের নামের ওপর ক্লিক করুন:",
+                f"📂 **{CATEGORIES[cat_key]}** (মোট {total}টি ফাইল)\nডাউনলোড করতে নামের ওপর ক্লিক করুন:",
                 parse_mode="Markdown",
                 reply_markup=markup,
             )
         return
 
-    if data.startswith("send_all:"):
-        cat_key = data.split(":", 1)[1]
-        items = list(items_col.find({"category": cat_key}).sort("created_at", 1))
+    if data_str.startswith("send_all:"):
+        cat_key = data_str.split(":", 1)[1]
+        items = list(reversed(get_category_items(cat_key)))
         if not items:
             await query.message.reply_text("⚠️ এই ক্যাটাগরিতে কোনো ফাইল নেই।")
             return
@@ -408,12 +394,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 logger.error(f"Error sending item: {e}")
         return
 
-    # ----- এডমিন অ্যাকশন (এডমিন চেকসহ) -----
+    # এডমিন চেক
     if not is_admin(user.id):
         await query.message.reply_text("⛔ আপনার এডমিন পারমিশন নেই!")
         return
 
-    if data == "adm:home":
+    if data_str == "adm:home":
         context.user_data.pop("upload_category", None)
         await query.edit_message_text(
             "🔐 **এডমিন প্যানেল**\nআপনি কী করতে চান?",
@@ -422,44 +408,44 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    if data == "adm:upload_menu":
+    if data_str == "adm:upload_menu":
         await query.edit_message_text(
             "📤 কোন ক্যাটাগরিতে ফাইল আপলোড করতে চান?",
             reply_markup=get_admin_category_markup("up_cat"),
         )
         return
 
-    if data.startswith("up_cat:"):
-        cat_key = data.split(":", 1)[1]
+    if data_str.startswith("up_cat:"):
+        cat_key = data_str.split(":", 1)[1]
         context.user_data["upload_category"] = cat_key
         done_markup = InlineKeyboardMarkup(
             [[InlineKeyboardButton("❌ বাতিল / ফিরে যান", callback_data="adm:done_upload")]]
         )
         await query.edit_message_text(
-            f"📥 **{CATEGORIES[cat_key]}**-এ আপলোড মোড চালু হয়েছে।\n\nএখন যেকোনো ফাইল (Document, Photo, Video, Audio বা Text) পাঠান। একসাথে একাধিক ফাইলও পাঠাতে পারবেন!",
+            f"📥 **{CATEGORIES[cat_key]}**-এ আপলোড মোড চালু হয়েছে।\nএখন যেকোনো ফাইল বা টেক্সট পাঠান:",
             parse_mode="Markdown",
             reply_markup=done_markup,
         )
         return
 
-    if data == "adm:done_upload":
+    if data_str == "adm:done_upload":
         context.user_data.pop("upload_category", None)
         await query.edit_message_text(
-            "✅ আপলোড মোড বন্ধ করা হয়েছে।\n\n🔐 **এডমিন প্যানেল**",
+            "✅ আপলোড শেষ হয়েছে।\n\n🔐 **এডমিন প্যানেল**",
             parse_mode="Markdown",
             reply_markup=get_admin_menu_markup(),
         )
         return
 
-    if data == "adm:delete_menu":
+    if data_str == "adm:delete_menu":
         await query.edit_message_text(
             "🗑️ কোন ক্যাটাগরি থেকে ফাইল ডিলিট করতে চান?",
             reply_markup=get_admin_category_markup("del_cat"),
         )
         return
 
-    if data.startswith("del_cat:") or data.startswith("del_page:"):
-        parts = data.split(":")
+    if data_str.startswith("del_cat:") or data_str.startswith("del_page:"):
+        parts = data_str.split(":")
         cat_key = parts[1]
         page = int(parts[2]) if len(parts) > 2 else 0
         markup, total = build_delete_markup(cat_key, page)
@@ -470,39 +456,21 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    if data.startswith("del_item:"):
-        _, item_id, cat_key, page_str = data.split(":")
-        try:
-            items_col.delete_one({"_id": ObjectId(item_id)})
-        except Exception as e:
-            logger.error(f"Delete error: {e}")
+    if data_str.startswith("del_item:"):
+        _, item_id, cat_key, page_str = data_str.split(":")
+        all_data = load_data()
+        all_data["items"] = [x for x in all_data["items"] if x.get("id") != item_id]
+        save_data(all_data)
 
         markup, total = build_delete_markup(cat_key, int(page_str))
         await query.edit_message_text(
-            f"✅ ফাইল ডিলিট করা হয়েছে!\n\n🗑️ **{CATEGORIES[cat_key]}** (বাকি {total}টি):",
+            f"✅ ডিলিট হয়েছে!\n\n🗑️ **{CATEGORIES[cat_key]}** (বাকি {total}টি):",
             parse_mode="Markdown",
             reply_markup=markup,
         )
-        return
-
-    if data == "adm:stats":
-        total_users = users_col.count_documents({})
-        stats_lines = [f"📊 **বটের পরিসংখ্যান**\n\n👥 মোট ইউজার: `{total_users}` জন\n"]
-        for key, label in CATEGORIES.items():
-            cnt = items_col.count_documents({"category": key})
-            stats_lines.append(f"• {label}: `{cnt}` টি")
-
-        back_markup = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("🔙 ফিরে যান", callback_data="adm:home")]]
-        )
-        await query.edit_message_text(
-            "\n".join(stats_lines),
-            parse_mode="Markdown",
-            reply_markup=back_markup,
-        )
 
 
-# ================= Render-এর জন্য হেলথ চেক ওয়েব সার্ভার =================
+# ================= ওয়েব সার্ভার (cron-job.org এর জন্য) =================
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -511,7 +479,7 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.wfile.write(b"Bot is running!")
 
     def log_message(self, format, *args):
-        return  # অপ্রয়োজনীয় লগ বন্ধ রাখার জন্য
+        return
 
 
 def run_web_server():
@@ -520,12 +488,10 @@ def run_web_server():
     server.serve_forever()
 
 
-# ================= মেইন ফাংশন =================
 def main():
     threading.Thread(target=run_web_server, daemon=True).start()
 
     app = ApplicationBuilder().token(BOT_TOKEN).build()
-
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_handler(CommandHandler("cancel", cancel_cmd))
