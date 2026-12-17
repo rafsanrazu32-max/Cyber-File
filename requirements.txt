@@ -1,0 +1,3 @@
+python-telegram-bot>=22.0
+pymongo>=4.6
+dnspython>=2.6
